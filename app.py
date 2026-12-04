@@ -21,6 +21,7 @@ def load_resources() -> tuple[
     pd.DataFrame,
     dict[str, str],
     float,
+    tuple[int, int],
 ]:
     """모델, 입력 변수, 국가명 매핑, 비교표 RMSE를 불러옵니다."""
     # 저장된 모델 패키지를 읽고 딕셔너리 키를 먼저 출력합니다.
@@ -29,7 +30,7 @@ def load_resources() -> tuple[
         raise TypeError("저장된 모델 파일의 최상위 값이 딕셔너리가 아닙니다.")
     print(f"모델 패키지 키: {list(model_package.keys())}")
 
-    required_keys = {"pipeline", "features"}
+    required_keys = {"pipeline", "features", "train_year_range"}
     missing_keys = required_keys.difference(model_package)
     if missing_keys:
         raise KeyError(f"모델 패키지에 필요한 키가 없습니다: {sorted(missing_keys)}")
@@ -41,6 +42,18 @@ def load_resources() -> tuple[
         isinstance(feature, str) for feature in features
     ):
         raise TypeError("모델 패키지의 'features' 값이 문자열 목록이 아닙니다.")
+    train_year_range = model_package["train_year_range"]
+    if (
+        not isinstance(train_year_range, (tuple, list))
+        or len(train_year_range) != 2
+        or not all(isinstance(year, int) for year in train_year_range)
+    ):
+        raise TypeError(
+            "모델 패키지의 'train_year_range' 값이 연도 두 개의 목록이 아닙니다."
+        )
+    train_year_range = (train_year_range[0], train_year_range[1])
+    if train_year_range[0] > train_year_range[1]:
+        raise ValueError("모델 패키지의 'train_year_range' 순서가 올바르지 않습니다.")
 
     # 모델 학습에 사용한 변수 목록과 모델 테이블의 열을 확인합니다.
     model_table = pd.read_csv(MODEL_TABLE_PATH)
@@ -94,7 +107,14 @@ def load_resources() -> tuple[
         )
     rmse_log10 = float(random_forest_rows.iloc[0])
 
-    return pipeline, features, model_table, country_names, rmse_log10
+    return (
+        pipeline,
+        features,
+        model_table,
+        country_names,
+        rmse_log10,
+        train_year_range,
+    )
 
 
 def _find_country_year_row(
@@ -145,6 +165,50 @@ def predict_log_oda(
 ) -> float:
     """국가코드와 연도로 입력 행을 구성해 log10 ODA를 예측합니다."""
     row = _find_country_year_row(country_code, year, model_table)
+    return _predict_row_log_oda(row, pipeline, features)
+
+
+def _missing_feature_reasons(row: pd.Series, features: list[str]) -> list[str]:
+    """누락된 모델 입력 변수와 이해하기 쉬운 결측 사유를 반환합니다."""
+    reasons = {
+        "log_gdp_pc": "1인당 GDP 자료 없음",
+        "log_gdp": "GDP 자료 없음",
+        "log_pop": "인구 자료 없음",
+        "log_dist": "국가 간 거리 자료 없음",
+        "fta_wto": "FTA/WTO 정보 없음",
+        "log_exports": "수출 자료 없음",
+        "diplo_disagreement": "외교적 거리 자료 없음",
+        "lag1_log_oda": "직전 연도 ODA 이력 없음",
+        "prev3_mean_log_oda": "이전 3개 연도에 유효한 ODA 이력 없음",
+        "life_expectancy": "기대수명 자료 없음",
+    }
+    return [
+        f"{feature} ({reasons.get(feature, '자료 없음')})"
+        for feature in features
+        if pd.isna(row[feature])
+    ]
+
+
+def _prediction_unavailable_message(
+    row: pd.Series,
+    features: list[str],
+) -> str | None:
+    """결측 입력이 있을 때 예측 불가 사유를 문장으로 만듭니다."""
+    missing_reasons = _missing_feature_reasons(row, features)
+    if not missing_reasons:
+        return None
+    return f"예측 불가: {', '.join(missing_reasons)}"
+
+
+def _predict_row_log_oda(
+    row: pd.Series,
+    pipeline: Pipeline,
+    features: list[str],
+) -> float:
+    """결측 입력을 거부한 뒤 단일 행의 log10 ODA를 예측합니다."""
+    unavailable_message = _prediction_unavailable_message(row, features)
+    if unavailable_message:
+        raise ValueError(unavailable_message)
     model_input = pd.DataFrame(
         [{feature: row[feature] for feature in features}],
         columns=features,
@@ -158,12 +222,15 @@ def predict_year_log_oda(
     model_table: pd.DataFrame,
     features: list[str],
 ) -> pd.Series:
-    """해당 연도 전체 수원국의 log10 ODA 예측값을 반환합니다."""
+    """해당 연도에서 입력 결측이 없는 수원국의 log10 ODA만 예측합니다."""
     year_rows = model_table.loc[model_table["year"].eq(year)]
     if year_rows.empty:
         raise ValueError(f"{year}년의 수원국 데이터가 없습니다.")
-    predictions = pipeline.predict(year_rows[features])
-    return pd.Series(predictions, index=year_rows.index, dtype="float64")
+    valid_rows = year_rows.loc[~year_rows[features].isna().any(axis=1)]
+    if valid_rows.empty:
+        raise ValueError(f"{year}년에 결측이 없는 모델 입력 행이 없습니다.")
+    predictions = pipeline.predict(valid_rows[features])
+    return pd.Series(predictions, index=valid_rows.index, dtype="float64")
 
 
 def log_oda_to_dollars(log_oda: float) -> float:
@@ -233,9 +300,13 @@ def show_oda_prediction(
     year = prompt_year(country_code, model_table)
     row = _find_country_year_row(country_code, year, model_table)
 
-    log_prediction = predict_log_oda(
-        country_code, year, pipeline, model_table, features
-    )
+    try:
+        log_prediction = predict_log_oda(
+            country_code, year, pipeline, model_table, features
+        )
+    except ValueError as error:
+        print(error)
+        return
     year_predictions = predict_year_log_oda(year, pipeline, model_table, features)
     percentile_rank = year_predictions.rank(
         method="min", ascending=False, pct=True
@@ -260,7 +331,8 @@ def show_oda_prediction(
     print(
         "예측 범위(log10 예측값 ± RMSE): "
         f"{format_dollars_in_millions(lower_dollars)} ~ "
-        f"{format_dollars_in_millions(upper_dollars)}"
+        f"{format_dollars_in_millions(upper_dollars)} "
+        "(대략적인 참고 범위이며 통계적 신뢰구간이 아닙니다)"
     )
     print(f"1인당 지원액: 약 {per_capita_dollars:,.2f}달러")
     print(f"해당 연도 전체 수원국 중 규모 등급: {size_grade}")
@@ -289,6 +361,7 @@ def show_country_comparison(
     model_table: pd.DataFrame,
     country_names: dict[str, str],
     rmse_log10: float,
+    train_year_range: tuple[int, int],
 ) -> None:
     """선택한 국가의 실제·예측 ODA와 시험 연도 판정 요약을 출력합니다."""
     country_code = prompt_country_code(model_table, country_names)
@@ -306,22 +379,40 @@ def show_country_comparison(
             f"{country_code}의 실제 ODA 또는 log_oda 값이 비어 있습니다."
         )
 
-    predicted_log_oda = pipeline.predict(country_rows[features])
     output_rows: list[dict[str, str]] = []
     test_verdicts: list[str] = []
-    for (_, row), prediction in zip(
-        country_rows.iterrows(), predicted_log_oda
-    ):
+    test_unavailable = 0
+    train_start, train_end = train_year_range
+    for _, row in country_rows.iterrows():
+        year = int(row["year"])
+        unavailable_message = _prediction_unavailable_message(row, features)
+        if unavailable_message:
+            if year > train_end:
+                test_unavailable += 1
+            output_rows.append(
+                {
+                    "연도": str(year),
+                    "실제 ODA": format_dollars_in_millions(float(row["oda"])),
+                    "예측 ODA": "예측 불가",
+                    "차이(log10)": "예측 불가",
+                    "판정": unavailable_message,
+                    "구분": "예측 불가",
+                }
+            )
+            continue
+
+        prediction = _predict_row_log_oda(row, pipeline, features)
         difference_log10 = float(row["log_oda"]) - float(prediction)
         verdict = _classify_prediction_difference(
             difference_log10, rmse_log10
         )
-        year = int(row["year"])
-        if year >= 2016:
+        if train_start <= year <= train_end:
+            period = "학습 연도"
+        elif year > train_end:
             period = "시험 연도"
             test_verdicts.append(verdict)
         else:
-            period = "학습 연도(참고용)"
+            period = "학습 전 연도(참고용)"
         output_rows.append(
             {
                 "연도": str(year),
@@ -346,8 +437,9 @@ def show_country_comparison(
         "예측보다 이례적으로 많음",
         "예측보다 이례적으로 적음",
     ]
-    print("\n시험 연도(2016년 이후) 판정 결과")
-    print(f"시험 연도 데이터: {len(test_verdicts)}건")
+    print(f"\n시험 연도({train_end + 1}년 이후) 판정 결과")
+    print(f"시험 연도 예측 가능 데이터: {len(test_verdicts)}건")
+    print(f"시험 연도 예측 불가 데이터: {test_unavailable}건")
     for verdict in verdicts:
         print(f"{verdict}: {test_verdicts.count(verdict)}건")
 
@@ -390,11 +482,16 @@ def show_scenario_analysis(
     country_code = prompt_country_code(model_table, country_names)
     year = prompt_year(country_code, model_table)
     row = _find_country_year_row(country_code, year, model_table)
+    unavailable_message = _prediction_unavailable_message(row, features)
+    if unavailable_message:
+        print(unavailable_message)
+        print("이 결과는 모델이 학습한 상관관계이며 인과효과가 아닙니다")
+        return
     scenario_input = pd.DataFrame(
         [{feature: row[feature] for feature in features}],
         columns=features,
     )
-    baseline_log_oda = float(pipeline.predict(scenario_input)[0])
+    baseline_log_oda = _predict_row_log_oda(row, pipeline, features)
     baseline_dollars = log_oda_to_dollars(baseline_log_oda)
 
     country_name = country_names.get(country_code, country_code)
@@ -492,7 +589,14 @@ def show_scenario_analysis(
 
 def main() -> None:
     # 메뉴에 필요한 모델과 데이터 파일을 시작할 때 불러옵니다.
-    pipeline, features, model_table, country_names, rmse_log10 = load_resources()
+    (
+        pipeline,
+        features,
+        model_table,
+        country_names,
+        rmse_log10,
+        train_year_range,
+    ) = load_resources()
     print(f"RandomForestRegressor 시험 RMSE(log10): {rmse_log10:.4f}")
 
     # 사용자가 종료를 선택할 때까지 메인 메뉴를 반복합니다.
@@ -514,7 +618,12 @@ def main() -> None:
             continue
         if choice == "2":
             show_country_comparison(
-                pipeline, features, model_table, country_names, rmse_log10
+                pipeline,
+                features,
+                model_table,
+                country_names,
+                rmse_log10,
+                train_year_range,
             )
             continue
         if choice == "3":
