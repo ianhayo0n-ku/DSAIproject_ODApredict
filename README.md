@@ -1,5 +1,7 @@
 # DSAIproject_ODApredict
 한국의 수원국별 연간 양자 ODA(순지출, 현재 US$) 규모를 2001~2020년 데이터로 예측하는 CLI 프로젝트입니다.
+## SW 이름
+이 SW의 이름은 **ODAcle**입니다. ODA와 Oracle(신탁)을 합친 이름인데요, 신탁과 같이 ODA를 예측하는 이 모델의 기능과 동시에 그럼에도 틀릴 수도 있다는 한계를 내포합니다.
 
 ## 데이터 출처
 - 한국발 양자 ODA(순지출, 현재 US$): World Bank, 지표 DC.DAC.KORL.CD (원자료: OECD DAC)
