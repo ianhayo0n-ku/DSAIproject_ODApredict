@@ -1,4 +1,5 @@
 from pathlib import Path
+import math
 from typing import Any
 
 import joblib
@@ -351,6 +352,144 @@ def show_country_comparison(
         print(f"{verdict}: {test_verdicts.count(verdict)}건")
 
 
+def prompt_numeric_change(prompt: str, *, is_percentage: bool = False) -> float:
+    """유한한 숫자 변화를 입력받고, 비율은 -100% 초과로 제한합니다."""
+    while True:
+        raw_value = input(prompt).strip()
+        try:
+            value = float(raw_value)
+        except ValueError:
+            print("숫자로 입력해 주세요.")
+            continue
+        if not math.isfinite(value):
+            print("유한한 숫자로 입력해 주세요.")
+            continue
+        if is_percentage and value <= -100:
+            print("비율 변화는 -100%보다 크게 입력해 주세요.")
+            continue
+        return value
+
+
+def _has_numeric_values(row: pd.Series, columns: list[str]) -> bool:
+    """시나리오 변경에 필요한 값이 모두 숫자로 존재하는지 확인합니다."""
+    return all(
+        column in row.index
+        and pd.notna(row[column])
+        and math.isfinite(float(row[column]))
+        for column in columns
+    )
+
+
+def show_scenario_analysis(
+    pipeline: Pipeline,
+    features: list[str],
+    model_table: pd.DataFrame,
+    country_names: dict[str, str],
+) -> None:
+    """기준 예측과 선택한 입력 변수 시나리오의 예측 차이를 출력합니다."""
+    country_code = prompt_country_code(model_table, country_names)
+    year = prompt_year(country_code, model_table)
+    row = _find_country_year_row(country_code, year, model_table)
+    scenario_input = pd.DataFrame(
+        [{feature: row[feature] for feature in features}],
+        columns=features,
+    )
+    baseline_log_oda = float(pipeline.predict(scenario_input)[0])
+    baseline_dollars = log_oda_to_dollars(baseline_log_oda)
+
+    country_name = country_names.get(country_code, country_code)
+    print(f"\n{country_name} ({country_code}), {year}년")
+    print(f"기준 예측 ODA: {format_dollars_in_millions(baseline_dollars)}")
+
+    while True:
+        print("\n시나리오 선택")
+        print("a) 1인당 GDP와 GDP 변화")
+        print("b) 한국과 FTA 체결")
+        print("c) 직전 연도 ODA 변화")
+        print("d) 외교적 거리 변화")
+        choice = input("시나리오(a/b/c/d): ").strip().lower()
+
+        if choice == "a":
+            changed_features = ["log_gdp_pc", "log_gdp"]
+            if not all(feature in features for feature in changed_features):
+                print("모델 입력에 GDP 변수가 없어 이 시나리오를 적용할 수 없습니다.")
+                continue
+            if not _has_numeric_values(row, changed_features):
+                print("해당 국가-연도에 GDP 입력값이 없어 이 시나리오를 적용할 수 없습니다.")
+                continue
+            percentage = prompt_numeric_change(
+                "1인당 GDP와 GDP 변화율(%, 예: 10 또는 -5): ",
+                is_percentage=True,
+            )
+            log_change = math.log10(1 + percentage / 100)
+            scenario_input.loc[0, changed_features] += log_change
+            scenario_name = f"1인당 GDP와 GDP {percentage:+.1f}%"
+            break
+
+        if choice == "b":
+            if "fta_wto" not in features:
+                print("모델 입력에 fta_wto 변수가 없어 이 시나리오를 적용할 수 없습니다.")
+                continue
+            scenario_input.loc[0, "fta_wto"] = 1
+            scenario_name = "한국과 FTA 체결 (fta_wto=1)"
+            break
+
+        if choice == "c":
+            changed_features = ["lag1_log_oda", "prev3_mean_log_oda"]
+            if not all(feature in features for feature in changed_features):
+                print("모델 입력에 직전 ODA 변수가 없어 이 시나리오를 적용할 수 없습니다.")
+                continue
+            if not _has_numeric_values(row, changed_features):
+                print(
+                    "해당 국가-연도에 직전 ODA 입력값이 없어 "
+                    "이 시나리오를 적용할 수 없습니다."
+                )
+                continue
+            percentage = prompt_numeric_change(
+                "직전 연도 ODA 변화율(%, 예: 10 또는 -5): ",
+                is_percentage=True,
+            )
+            log_change = math.log10(1 + percentage / 100)
+            scenario_input.loc[0, changed_features] += log_change
+            scenario_name = f"직전 연도 ODA {percentage:+.1f}%"
+            break
+
+        if choice == "d":
+            if "diplo_disagreement" not in features:
+                print("모델 입력에 diplo_disagreement 변수가 없어 이 시나리오를 적용할 수 없습니다.")
+                continue
+            if not _has_numeric_values(row, ["diplo_disagreement"]):
+                print("해당 국가-연도에 외교적 거리 입력값이 없어 이 시나리오를 적용할 수 없습니다.")
+                continue
+            original_distance = float(row["diplo_disagreement"])
+            while True:
+                distance_change = prompt_numeric_change(
+                    "외교적 거리 변화량(예: 0.1 또는 -0.1): "
+                )
+                if original_distance + distance_change < 0:
+                    print("변경 후 외교적 거리는 0 이상이어야 합니다.")
+                    continue
+                scenario_input.loc[0, "diplo_disagreement"] = (
+                    original_distance + distance_change
+                )
+                break
+            scenario_name = f"외교적 거리 {distance_change:+.3f}"
+            break
+
+        print("a, b, c 또는 d를 입력해 주세요.")
+
+    scenario_log_oda = float(pipeline.predict(scenario_input)[0])
+    scenario_dollars = log_oda_to_dollars(scenario_log_oda)
+    change_dollars = scenario_dollars - baseline_dollars
+    change_percentage = change_dollars / baseline_dollars * 100
+
+    print(f"\n적용 시나리오: {scenario_name}")
+    print(f"변경 후 예측 ODA: {format_dollars_in_millions(scenario_dollars)}")
+    print(f"기준 대비 증감액: {change_dollars / 1_000_000:+,.1f}백만 달러")
+    print(f"기준 대비 증감률: {change_percentage:+.1f}%")
+    print("이 결과는 모델이 학습한 상관관계이며 인과효과가 아닙니다")
+
+
 def main() -> None:
     # 메뉴에 필요한 모델과 데이터 파일을 시작할 때 불러옵니다.
     pipeline, features, model_table, country_names, rmse_log10 = load_resources()
@@ -379,7 +518,9 @@ def main() -> None:
             )
             continue
         if choice == "3":
-            print("준비 중")
+            show_scenario_analysis(
+                pipeline, features, model_table, country_names
+            )
             continue
         print("잘못된 입력입니다. 1, 2, 3 또는 0을 입력해 주세요.")
 
