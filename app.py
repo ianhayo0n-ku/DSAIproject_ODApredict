@@ -265,6 +265,92 @@ def show_oda_prediction(
     print(f"해당 연도 전체 수원국 중 규모 등급: {size_grade}")
 
 
+def _classify_prediction_difference(
+    difference_log10: float,
+    rmse_log10: float,
+) -> str:
+    """로그 차이의 크기와 방향을 RMSE 기준으로 판정합니다."""
+    absolute_difference = abs(difference_log10)
+    if absolute_difference <= 0.5 * rmse_log10:
+        return "예측과 비슷"
+    if absolute_difference <= rmse_log10:
+        if difference_log10 > 0:
+            return "예측보다 다소 많음"
+        return "예측보다 다소 적음"
+    if difference_log10 > 0:
+        return "예측보다 이례적으로 많음"
+    return "예측보다 이례적으로 적음"
+
+
+def show_country_comparison(
+    pipeline: Pipeline,
+    features: list[str],
+    model_table: pd.DataFrame,
+    country_names: dict[str, str],
+    rmse_log10: float,
+) -> None:
+    """선택한 국가의 실제·예측 ODA와 시험 연도 판정 요약을 출력합니다."""
+    country_code = prompt_country_code(model_table, country_names)
+    country_rows = model_table.loc[
+        model_table["country_code"].eq(country_code)
+    ].sort_values("year")
+    required_columns = {"oda", "log_oda"}
+    missing_columns = required_columns.difference(country_rows.columns)
+    if missing_columns:
+        raise ValueError(
+            f"model_table.csv에 실제 ODA 열이 없습니다: {sorted(missing_columns)}"
+        )
+    if country_rows[["oda", "log_oda"]].isna().any().any():
+        raise ValueError(
+            f"{country_code}의 실제 ODA 또는 log_oda 값이 비어 있습니다."
+        )
+
+    predicted_log_oda = pipeline.predict(country_rows[features])
+    output_rows: list[dict[str, str]] = []
+    test_verdicts: list[str] = []
+    for (_, row), prediction in zip(
+        country_rows.iterrows(), predicted_log_oda
+    ):
+        difference_log10 = float(row["log_oda"]) - float(prediction)
+        verdict = _classify_prediction_difference(
+            difference_log10, rmse_log10
+        )
+        year = int(row["year"])
+        if year >= 2016:
+            period = "시험 연도"
+            test_verdicts.append(verdict)
+        else:
+            period = "학습 연도(참고용)"
+        output_rows.append(
+            {
+                "연도": str(year),
+                "실제 ODA": format_dollars_in_millions(float(row["oda"])),
+                "예측 ODA": format_dollars_in_millions(
+                    log_oda_to_dollars(float(prediction))
+                ),
+                "차이(log10)": f"{difference_log10:+.4f}",
+                "판정": verdict,
+                "구분": period,
+            }
+        )
+
+    country_name = country_names.get(country_code, country_code)
+    print(f"\n{country_name} ({country_code}) 연도별 실제·예측 비교")
+    print(pd.DataFrame(output_rows).to_string(index=False))
+
+    verdicts = [
+        "예측과 비슷",
+        "예측보다 다소 많음",
+        "예측보다 다소 적음",
+        "예측보다 이례적으로 많음",
+        "예측보다 이례적으로 적음",
+    ]
+    print("\n시험 연도(2016년 이후) 판정 결과")
+    print(f"시험 연도 데이터: {len(test_verdicts)}건")
+    for verdict in verdicts:
+        print(f"{verdict}: {test_verdicts.count(verdict)}건")
+
+
 def main() -> None:
     # 메뉴에 필요한 모델과 데이터 파일을 시작할 때 불러옵니다.
     pipeline, features, model_table, country_names, rmse_log10 = load_resources()
@@ -287,7 +373,12 @@ def main() -> None:
                 pipeline, features, model_table, country_names, rmse_log10
             )
             continue
-        if choice in {"2", "3"}:
+        if choice == "2":
+            show_country_comparison(
+                pipeline, features, model_table, country_names, rmse_log10
+            )
+            continue
+        if choice == "3":
             print("준비 중")
             continue
         print("잘못된 입력입니다. 1, 2, 3 또는 0을 입력해 주세요.")
