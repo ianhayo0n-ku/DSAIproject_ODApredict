@@ -1,5 +1,5 @@
 # DSAIproject_ODApredict
-Predicts ODA size from Korea to a recipient contry
+한국의 수원국별 연간 양자 ODA(순지출, 현재 US$) 규모를 2001~2020년 데이터로 예측하는 CLI 프로젝트입니다.
 
 ## 데이터 출처
 - 한국발 양자 ODA(순지출, 현재 US$): World Bank, 지표 DC.DAC.KORL.CD (원자료: OECD DAC)
@@ -12,18 +12,70 @@ Predicts ODA size from Korea to a recipient contry
   - URL: https://www.cepii.fr/cepii/en/bdd_modele/bdd_modele_item.asp?id=8 → CSV 다운로드
   - 용량이 커서 GitHub에는 올리지 않음. 받은 파일을 data/raw/cepii/ 에 직접 넣을 것.
 
-## 실행 환경 설정
+## 폴더 구조
 
-가상 환경은 개발 의존성을 프로젝트별로 분리하는 방법이며, 프로그램 배포를 막지 않습니다. `.venv` 폴더 자체를 공유하는 대신 `requirements.txt`를 제공하면 다른 컴퓨터에서도 필요한 패키지를 설치할 수 있습니다.
+```text
+.
+├── app.py                       # 사용자용 CLI
+├── prepare_data.py              # 원자료 정리 및 ODA 패널 생성
+├── build_features.py            # 모델 입력 변수와 model_table 생성
+├── model.py                     # 모델 학습·평가 및 저장
+├── requirements.txt
+├── data/
+│   ├── raw/                     # World Bank 원자료
+│   │   └── cepii/               # 내려받은 CEPII Gravity 원본 (레포에 없음)
+│   └── processed/               # oda_panel.csv, cepii_kor.csv, model_table.csv
+├── models/
+│   └── oda_model.joblib
+├── results/
+│   ├── baseline_results.csv
+│   └── model_comparison.csv
+└── figures/                     # 분석 시각화 결과
+```
 
-Windows PowerShell에서 프로젝트 폴더를 연 뒤 아래 명령을 실행합니다.
+CEPII Gravity 원본 CSV는 용량이 커서 레포에 포함되지 않습니다. 데이터를 다시 전처리하려면 원본 파일을 내려받아 `data/raw/cepii/`에 넣어야 합니다.
+
+## 설치 방법
+
+Windows PowerShell에서 프로젝트 폴더를 열고 가상 환경을 만든 뒤 의존성을 설치합니다.
 
 ```powershell
 py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r .\requirements.txt
-.\.venv\Scripts\python.exe .\app.py
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
 ```
 
-`joblib`은 `requirements.txt`에 포함되어 있으므로 별도로 설치할 필요가 없습니다. 설치와 실행에 반드시 같은 Python을 사용하세요. 예를 들어 전역 Python으로 실행하면 `.venv`에만 설치된 `joblib`을 찾지 못할 수 있습니다.
+VS Code에서는 `Python: Select Interpreter` 명령으로 `.venv\Scripts\python.exe`를 선택하세요. 설치와 실행은 같은 가상 환경에서 해야 합니다. `.venv` 폴더 자체를 공유하거나 제출할 필요는 없습니다.
 
-VS Code에서는 `Python: Select Interpreter` 명령을 실행하고 프로젝트의 `.venv\Scripts\python.exe`를 선택합니다. 과제 제출 시에는 `.venv` 폴더 대신 소스 코드, `requirements.txt`, 실행에 필요한 모델·데이터 파일을 포함합니다.
+## 실행 방법
+
+가상 환경을 활성화한 상태에서 실행합니다.
+
+```powershell
+python app.py
+```
+
+모델을 다시 학습하고 저장하려면 다음을 실행합니다.
+
+```powershell
+python model.py
+```
+
+`model.py`는 `data/processed/model_table.csv`를 사용해 모델을 학습하고 `models/oda_model.joblib`, `results/model_comparison.csv`를 갱신합니다. 앱을 실행할 때는 모델, 처리된 데이터, 비교 결과 파일이 준비되어 있어야 합니다.
+
+## 모델 성능 요약
+
+- 최종 모델: `RandomForestRegressor`
+- 시간 분할: 학습 2001~2015년, 시험 2016~2020년
+- 시험 데이터 580행의 로그 ODA 기준 R²: **0.8383** (약 0.838)
+- 같은 시험 데이터의 원래 달러 단위 ODA 기준 R²: 0.7242
+
+시험 성능은 시간 분할 평가의 완전 사례(모델 입력 변수와 타깃에 결측이 없는 데이터)에 대한 값입니다. R² 0.838은 로그 변환한 ODA를 평가한 것이므로 달러 단위 예측 오차가 작다는 뜻과 같지 않으며, 다른 기간이나 국가에 그대로 일반화된다고 보장하지 않습니다. 모델은 관측 데이터의 상관관계를 학습하므로 인과효과를 나타내지 않습니다. `model.py`가 함께 출력하는 무작위 80/20 분할 결과는 참고용이며 공식 성능 지표가 아닙니다.
+
+## CLI 메뉴
+
+1. **예상 ODA 규모 계산**: 국가코드와 연도를 입력하면 예측 ODA, 통계적 신뢰구간이 아닌 RMSE 기반 참고 범위, 1인당 예측액과 해당 연도의 상대적 규모 등급을 보여줍니다.
+2. **예측 대비 실제 비교·판정**: 국가별 연도에 대한 실제 ODA와 예측 ODA, 로그 차이 및 판정을 표로 보여주고 시험 연도 판정 건수를 요약합니다.
+3. **시나리오 분석**: GDP, 한국과의 FTA, 직전 ODA, 외교적 거리 입력을 바꿨을 때 예측값이 어떻게 달라지는지 비교합니다. 결과는 인과효과가 아닙니다.
+
+모델 입력 변수 중 결측이 있는 국가-연도는 예측하지 않고 결측 변수와 사유를 표시합니다.
