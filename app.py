@@ -148,12 +148,21 @@ def predict_log_oda(
         [{feature: row[feature] for feature in features}],
         columns=features,
     )
-    missing_features = model_input.columns[model_input.isna().any()].tolist()
-    if missing_features:
-        raise ValueError(
-            f"해당 국가-연도 행의 모델 입력값이 비어 있습니다: {missing_features}"
-        )
     return float(pipeline.predict(model_input)[0])
+
+
+def predict_year_log_oda(
+    year: int,
+    pipeline: Pipeline,
+    model_table: pd.DataFrame,
+    features: list[str],
+) -> pd.Series:
+    """해당 연도 전체 수원국의 log10 ODA 예측값을 반환합니다."""
+    year_rows = model_table.loc[model_table["year"].eq(year)]
+    if year_rows.empty:
+        raise ValueError(f"{year}년의 수원국 데이터가 없습니다.")
+    predictions = pipeline.predict(year_rows[features])
+    return pd.Series(predictions, index=year_rows.index, dtype="float64")
 
 
 def log_oda_to_dollars(log_oda: float) -> float:
@@ -170,10 +179,18 @@ def prompt_country_code(
     model_table: pd.DataFrame,
     country_names: dict[str, str],
 ) -> str:
-    """model_table에 없는 국가코드는 다시 입력받습니다."""
+    """국가코드를 입력받고, '목록'이면 이용 가능한 국가를 표시합니다."""
     valid_codes = set(model_table["country_code"].dropna())
     while True:
         country_code = input("국가 코드 입력: ").strip().upper()
+        if country_code == "목록":
+            print("이용 가능한 국가코드와 국가 이름:")
+            for code in sorted(
+                valid_codes,
+                key=lambda value: (country_names.get(value, value), value),
+            ):
+                print(f"{code}: {country_names.get(code, code)}")
+            continue
         if country_code in valid_codes:
             country_name = country_names.get(country_code, country_code)
             print(f"선택 국가: {country_name} ({country_code})")
@@ -182,7 +199,7 @@ def prompt_country_code(
 
 
 def prompt_year(country_code: str, model_table: pd.DataFrame) -> int:
-    """숫자가 아니거나 해당 국가 데이터에 없는 연도는 다시 입력받습니다."""
+    """2001~2020 범위에서 해당 국가에 데이터가 있는 연도를 받습니다."""
     while True:
         raw_year = input("연도 입력: ").strip()
         try:
@@ -191,12 +208,61 @@ def prompt_year(country_code: str, model_table: pd.DataFrame) -> int:
             print("연도는 숫자로 입력해 주세요.")
             continue
 
+        if year < 2001 or year > 2020:
+            print("연도는 2001~2020년 범위에서 입력해 주세요.")
+            continue
+
         try:
             _find_country_year_row(country_code, year, model_table)
         except ValueError as error:
             print(f"{error} 다시 입력해 주세요.")
             continue
         return year
+
+
+def show_oda_prediction(
+    pipeline: Pipeline,
+    features: list[str],
+    model_table: pd.DataFrame,
+    country_names: dict[str, str],
+    rmse_log10: float,
+) -> None:
+    """국가·연도 입력을 받아 최종 모델 예측과 규모 등급을 출력합니다."""
+    country_code = prompt_country_code(model_table, country_names)
+    year = prompt_year(country_code, model_table)
+    row = _find_country_year_row(country_code, year, model_table)
+
+    log_prediction = predict_log_oda(
+        country_code, year, pipeline, model_table, features
+    )
+    year_predictions = predict_year_log_oda(year, pipeline, model_table, features)
+    percentile_rank = year_predictions.rank(
+        method="min", ascending=False, pct=True
+    ).loc[row.name]
+    if percentile_rank <= 0.1:
+        size_grade = "대규모"
+    elif percentile_rank <= 0.5:
+        size_grade = "중규모"
+    else:
+        size_grade = "소규모"
+
+    predicted_dollars = log_oda_to_dollars(log_prediction)
+    lower_dollars = log_oda_to_dollars(log_prediction - rmse_log10)
+    upper_dollars = log_oda_to_dollars(log_prediction + rmse_log10)
+    population = log_oda_to_dollars(float(row["log_pop"]))
+    per_capita_dollars = predicted_dollars / population
+
+    print("\n예상 ODA 규모")
+    print(f"국가: {country_names.get(country_code, country_code)} ({country_code})")
+    print(f"연도: {year}년")
+    print(f"예측 ODA: {format_dollars_in_millions(predicted_dollars)}")
+    print(
+        "예측 범위(log10 예측값 ± RMSE): "
+        f"{format_dollars_in_millions(lower_dollars)} ~ "
+        f"{format_dollars_in_millions(upper_dollars)}"
+    )
+    print(f"1인당 지원액: 약 {per_capita_dollars:,.2f}달러")
+    print(f"해당 연도 전체 수원국 중 규모 등급: {size_grade}")
 
 
 def main() -> None:
@@ -216,7 +282,12 @@ def main() -> None:
         if choice == "0":
             print("프로그램을 종료합니다.")
             break
-        if choice in {"1", "2", "3"}:
+        if choice == "1":
+            show_oda_prediction(
+                pipeline, features, model_table, country_names, rmse_log10
+            )
+            continue
+        if choice in {"2", "3"}:
             print("준비 중")
             continue
         print("잘못된 입력입니다. 1, 2, 3 또는 0을 입력해 주세요.")
