@@ -1,0 +1,226 @@
+from pathlib import Path
+from typing import Any
+
+import joblib
+import pandas as pd
+from sklearn.pipeline import Pipeline
+
+
+# 이 파일이 있는 폴더를 기준으로 데이터와 모델 경로를 구성합니다.
+BASE_DIR = Path(__file__).resolve().parent
+MODEL_PATH = BASE_DIR / "models" / "oda_model.joblib"
+MODEL_TABLE_PATH = BASE_DIR / "data" / "processed" / "model_table.csv"
+COUNTRY_DATA_PATH = BASE_DIR / "data" / "raw" / "kor_oda_wb.csv"
+MODEL_COMPARISON_PATH = BASE_DIR / "results" / "model_comparison.csv"
+
+
+def load_resources() -> tuple[
+    Pipeline,
+    list[str],
+    pd.DataFrame,
+    dict[str, str],
+    float,
+]:
+    """모델, 입력 변수, 국가명 매핑, 비교표 RMSE를 불러옵니다."""
+    # 저장된 모델 패키지를 읽고 딕셔너리 키를 먼저 출력합니다.
+    model_package: Any = joblib.load(MODEL_PATH)
+    if not isinstance(model_package, dict):
+        raise TypeError("저장된 모델 파일의 최상위 값이 딕셔너리가 아닙니다.")
+    print(f"모델 패키지 키: {list(model_package.keys())}")
+
+    required_keys = {"pipeline", "features"}
+    missing_keys = required_keys.difference(model_package)
+    if missing_keys:
+        raise KeyError(f"모델 패키지에 필요한 키가 없습니다: {sorted(missing_keys)}")
+    pipeline = model_package["pipeline"]
+    features = model_package["features"]
+    if not isinstance(pipeline, Pipeline):
+        raise TypeError("모델 패키지의 'pipeline' 값이 sklearn Pipeline이 아닙니다.")
+    if not isinstance(features, list) or not all(
+        isinstance(feature, str) for feature in features
+    ):
+        raise TypeError("모델 패키지의 'features' 값이 문자열 목록이 아닙니다.")
+
+    # 모델 학습에 사용한 변수 목록과 모델 테이블의 열을 확인합니다.
+    model_table = pd.read_csv(MODEL_TABLE_PATH)
+    required_columns = {"country_code", "year", *features}
+    missing_columns = required_columns.difference(model_table.columns)
+    if missing_columns:
+        raise ValueError(
+            f"model_table.csv에 필요한 열이 없습니다: {sorted(missing_columns)}"
+        )
+    model_table["country_code"] = (
+        model_table["country_code"].astype("string").str.strip().str.upper()
+    )
+    model_table["year"] = pd.to_numeric(model_table["year"], errors="coerce")
+    if model_table["year"].isna().any() or model_table["year"].mod(1).ne(0).any():
+        raise ValueError("model_table.csv의 year 열에 유효하지 않은 연도가 있습니다.")
+
+    # 원본 파일은 첫 네 줄을 건너뛰고 국가코드에서 국가명으로 매핑합니다.
+    country_data = pd.read_csv(
+        COUNTRY_DATA_PATH,
+        skiprows=4,
+        usecols=["Country Code", "Country Name"],
+        dtype={"Country Code": "string"},
+    )
+    country_data = country_data.dropna(subset=["Country Code", "Country Name"])
+    country_data["Country Code"] = (
+        country_data["Country Code"].str.strip().str.upper()
+    )
+    country_names = dict(
+        zip(country_data["Country Code"], country_data["Country Name"])
+    )
+
+    # 비교표에서 RandomForestRegressor의 로그 스케일 시험 RMSE를 읽습니다.
+    comparison = pd.read_csv(MODEL_COMPARISON_PATH)
+    required_comparison_columns = {"model", "test_rmse_log10"}
+    missing_comparison_columns = required_comparison_columns.difference(
+        comparison.columns
+    )
+    if missing_comparison_columns:
+        raise ValueError(
+            "model_comparison.csv에 필요한 열이 없습니다: "
+            f"{sorted(missing_comparison_columns)}"
+        )
+    random_forest_rows = comparison.loc[
+        comparison["model"].eq("RandomForestRegressor"),
+        "test_rmse_log10",
+    ]
+    if len(random_forest_rows) != 1 or pd.isna(random_forest_rows.iloc[0]):
+        raise ValueError(
+            "model_comparison.csv에서 RandomForestRegressor의 "
+            "test_rmse_log10 값을 하나 찾지 못했습니다."
+        )
+    rmse_log10 = float(random_forest_rows.iloc[0])
+
+    return pipeline, features, model_table, country_names, rmse_log10
+
+
+def _find_country_year_row(
+    country_code: str,
+    year: int,
+    model_table: pd.DataFrame,
+) -> pd.Series:
+    """국가-연도 행을 찾고, 찾지 못한 이유를 담아 오류를 냅니다."""
+    normalized_code = country_code.strip().upper()
+    country_rows = model_table.loc[
+        model_table["country_code"].eq(normalized_code)
+    ]
+    if country_rows.empty:
+        raise ValueError(
+            f"국가 코드 '{normalized_code}'가 model_table.csv에 없습니다."
+        )
+
+    minimum_year = int(model_table["year"].min())
+    maximum_year = int(model_table["year"].max())
+    if year < minimum_year or year > maximum_year:
+        raise ValueError(
+            f"연도 {year}는 전체 데이터 범위 "
+            f"{minimum_year}~{maximum_year}년 밖입니다."
+        )
+
+    matching_rows = country_rows.loc[country_rows["year"].eq(year)]
+    if matching_rows.empty:
+        country_years = country_rows["year"].astype(int)
+        raise ValueError(
+            f"국가 코드 '{normalized_code}'의 {year}년 행이 없습니다. "
+            f"해당 국가의 데이터 연도 범위는 "
+            f"{country_years.min()}~{country_years.max()}년입니다."
+        )
+    if len(matching_rows) > 1:
+        raise ValueError(
+            f"국가 코드 '{normalized_code}'와 {year}년에 해당하는 행이 "
+            "여러 개 있습니다."
+        )
+    return matching_rows.iloc[0]
+
+
+def predict_log_oda(
+    country_code: str,
+    year: int,
+    pipeline: Pipeline,
+    model_table: pd.DataFrame,
+    features: list[str],
+) -> float:
+    """국가코드와 연도로 입력 행을 구성해 log10 ODA를 예측합니다."""
+    row = _find_country_year_row(country_code, year, model_table)
+    model_input = pd.DataFrame(
+        [{feature: row[feature] for feature in features}],
+        columns=features,
+    )
+    missing_features = model_input.columns[model_input.isna().any()].tolist()
+    if missing_features:
+        raise ValueError(
+            f"해당 국가-연도 행의 모델 입력값이 비어 있습니다: {missing_features}"
+        )
+    return float(pipeline.predict(model_input)[0])
+
+
+def log_oda_to_dollars(log_oda: float) -> float:
+    """log10 ODA 값을 달러 단위로 변환합니다."""
+    return 10**log_oda
+
+
+def format_dollars_in_millions(dollars: float) -> str:
+    """달러 값을 '약 N.N백만 달러' 형식으로 표시합니다."""
+    return f"약 {dollars / 1_000_000:,.1f}백만 달러"
+
+
+def prompt_country_code(
+    model_table: pd.DataFrame,
+    country_names: dict[str, str],
+) -> str:
+    """model_table에 없는 국가코드는 다시 입력받습니다."""
+    valid_codes = set(model_table["country_code"].dropna())
+    while True:
+        country_code = input("국가 코드 입력: ").strip().upper()
+        if country_code in valid_codes:
+            country_name = country_names.get(country_code, country_code)
+            print(f"선택 국가: {country_name} ({country_code})")
+            return country_code
+        print("model_table.csv에 없는 국가 코드입니다. 다시 입력해 주세요.")
+
+
+def prompt_year(country_code: str, model_table: pd.DataFrame) -> int:
+    """숫자가 아니거나 해당 국가 데이터에 없는 연도는 다시 입력받습니다."""
+    while True:
+        raw_year = input("연도 입력: ").strip()
+        try:
+            year = int(raw_year)
+        except ValueError:
+            print("연도는 숫자로 입력해 주세요.")
+            continue
+
+        try:
+            _find_country_year_row(country_code, year, model_table)
+        except ValueError as error:
+            print(f"{error} 다시 입력해 주세요.")
+            continue
+        return year
+
+
+def main() -> None:
+    # 메뉴에 필요한 모델과 데이터 파일을 시작할 때 불러옵니다.
+    pipeline, features, model_table, country_names, rmse_log10 = load_resources()
+    print(f"RandomForestRegressor 시험 RMSE(log10): {rmse_log10:.4f}")
+
+    # 사용자가 종료를 선택할 때까지 메인 메뉴를 반복합니다.
+    while True:
+        print("\n메인 메뉴")
+        print("1) 예상 ODA 규모 계산")
+        print("2) 예측 대비 실제 비교·판정")
+        print("3) 시나리오 분석")
+        print("0) 종료")
+        choice = input("메뉴 번호를 선택하세요: ").strip()
+
+        if choice == "0":
+            print("프로그램을 종료합니다.")
+            break
+        if choice in {"1", "2", "3"}:
+            print("준비 중")
+            continue
+        print("잘못된 입력입니다. 1, 2, 3 또는 0을 입력해 주세요.")
+
+
+if __name__ == "__main__":
+    main()
